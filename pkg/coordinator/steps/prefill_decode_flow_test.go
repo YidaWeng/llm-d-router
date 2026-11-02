@@ -42,7 +42,7 @@ import (
 
 func TestSGLangPrefillDecode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	releasePrefill := make(chan struct{})
+	prefillCancelled := make(chan struct{})
 	var prefill, decode map[string]any
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -58,11 +58,8 @@ func TestSGLangPrefillDecode(t *testing.T) {
 			prefill = body
 			w.Header().Set(routing.PrefillEndpointHeader, "10.0.0.7:8000")
 			w.(http.Flusher).Flush()
-			select {
-			case <-releasePrefill:
-				_, _ = io.WriteString(w, "data: {\"meta_info\":{\"finish_reason\":{\"type\":\"length\",\"length\":0}}}\n\n"+reqcommon.SSEDone+"\n\n")
-			case <-r.Context().Done():
-			}
+			<-r.Context().Done()
+			close(prefillCancelled)
 			return
 		}
 		decode = body
@@ -80,24 +77,20 @@ func TestSGLangPrefillDecode(t *testing.T) {
 	reqCtx := &pipeline.RequestContext{OriginalPath: reqcommon.PathSGLangGenerate, Stream: true,
 		Body: map[string]any{"text": "hello", "stream": true, reqcommon.FieldBootstrapHost: "untrusted"}, ResponseWriter: recorder}
 	ctx = log.IntoContext(ctx, funcr.New(func(_, _ string) {}, funcr.Options{Verbosity: logutil.TRACE}))
-	require.NoError(t, prefillStep.Execute(ctx, reqCtx))
-	drain := reqCtx.PrefillDrain
-	t.Cleanup(func() { drain.Cancel() })
+	require.NoError(t, pipeline.New([]pipeline.Step{prefillStep, decodeStep}).Execute(ctx, reqCtx),
+		"decode must complete while prefill is held open")
 	require.Equal(t, "127.0.0.1", prefill[reqcommon.FieldBootstrapHost])
 	require.NotNil(t, prefill[reqcommon.FieldBootstrapRoom])
 	require.NotNil(t, prefill[reqcommon.FieldBootstrapPort])
-	require.NoError(t, decodeStep.Execute(ctx, reqCtx), "decode must complete while prefill is held open")
 	require.Equal(t, "10.0.0.7", decode[reqcommon.FieldBootstrapHost])
 	require.Equal(t, prefill[reqcommon.FieldBootstrapRoom], decode[reqcommon.FieldBootstrapRoom])
 	require.Equal(t, prefill[reqcommon.FieldBootstrapPort], decode[reqcommon.FieldBootstrapPort])
 	require.Equal(t, "data: decode\n\n", recorder.Body.String())
 	require.Nil(t, reqCtx.PrefillDrain)
-	close(releasePrefill)
 	select {
-	case <-drain.Done():
-		require.NoError(t, drain.Err())
+	case <-prefillCancelled:
 	case <-ctx.Done():
-		t.Fatal("prefill did not finish")
+		t.Fatal("pipeline completion did not cancel prefill")
 	}
 }
 

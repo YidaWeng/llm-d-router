@@ -149,10 +149,6 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 	if err := out.streamedError(DecodeStepName); err != nil {
 		return err
 	}
-	if reqCtx.PrefillDrain != nil {
-		reqCtx.PrefillDrain.Release()
-		reqCtx.PrefillDrain = nil
-	}
 	return nil
 }
 
