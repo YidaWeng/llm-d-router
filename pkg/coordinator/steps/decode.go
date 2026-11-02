@@ -115,8 +115,8 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		defer cancel(nil)
 		go func() {
 			select {
-			case <-drain.Done():
-				if err := drain.Err(); err != nil {
+			case err := <-drain.Result:
+				if err != nil {
 					cancel(fmt.Errorf("prefill stream: %w", err))
 				}
 			case <-decodeCtx.Done():
