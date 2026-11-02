@@ -26,7 +26,6 @@ import (
 	"mime"
 	"net"
 	"net/http"
-	"time"
 
 	"github.com/openai/openai-go/packages/ssestream"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -54,7 +53,6 @@ type PrefillStep struct {
 	gwClient        *gateway.Client
 	kv              kv.Connector
 	ec              ec.Connector
-	prefillGrace    time.Duration
 }
 
 func NewPrefillStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
@@ -73,22 +71,11 @@ func NewPrefillStep(gwClient *gateway.Client, params map[string]any) (pipeline.S
 	if err != nil {
 		return nil, fmt.Errorf("prefill: %w", err)
 	}
-	grace, present, err := paramDuration(params, "prefill_grace")
-	if err != nil {
-		return nil, fmt.Errorf("prefill: %w", err)
-	}
-	if !present {
-		grace = 30 * time.Second
-	}
-	if grace <= 0 {
-		return nil, errors.New("prefill: prefill_grace must be positive")
-	}
 	return &PrefillStep{
 		useOpenAIFormat: useOpenAI,
 		gwClient:        gwClient,
 		kv:              kvConn,
 		ec:              ecConn,
-		prefillGrace:    grace,
 	}, nil
 }
 
@@ -122,27 +109,8 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 			return errors.New("prefill: a prefill stream is already running")
 		}
 		var cancel context.CancelFunc
-		prefillCtx, cancel = context.WithCancel(context.WithoutCancel(ctx))
-		stop := context.AfterFunc(ctx, cancel)
-		drain = pipeline.NewPrefillDrain(
-			func() {
-				stop()
-				go func() {
-					defer cancel()
-					timer := time.NewTimer(s.prefillGrace)
-					defer timer.Stop()
-					select {
-					case <-drain.Done():
-					case <-timer.C:
-						logger.Info("prefill grace expired", "grace", s.prefillGrace)
-					}
-				}()
-			},
-			func() {
-				stop()
-				cancel()
-			},
-		)
+		prefillCtx, cancel = context.WithCancel(ctx)
+		drain = pipeline.NewPrefillDrain(cancel)
 		defer func() {
 			if !handedOff {
 				drain.Cancel()
@@ -179,9 +147,10 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		}
 		reqCtx.KVTransferParams[reqcommon.FieldBootstrapHost] = host
 		go func() {
+			defer drain.Cancel()
 			defer resp.Body.Close()
 			err := drainSGLangPrefill(resp)
-			if err != nil && !errors.Is(err, context.Canceled) {
+			if err != nil && prefillCtx.Err() == nil {
 				logger.Error(err, "prefill stream failed")
 			}
 			drain.Complete(err)

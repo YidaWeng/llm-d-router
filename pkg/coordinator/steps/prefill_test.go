@@ -1298,16 +1298,15 @@ func TestDrainSGLangPrefill(t *testing.T) {
 }
 
 func TestPrefillStep_SGLangCleanup(t *testing.T) {
-	grace := 50 * time.Millisecond
-	for _, name := range []string{"client cancellation", "explicit abort", "grace expiry"} {
+	for _, name := range []string{"client cancellation", "explicit abort"} {
 		t.Run(name, func(t *testing.T) {
 			testCtx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 			t.Cleanup(stop)
 			ctx, cancel := context.WithCancel(testCtx)
-			graceLogs := make(chan struct{}, 1)
+			failureLogs := make(chan struct{}, 1)
 			ctx = log.IntoContext(ctx, funcr.New(func(_, line string) {
-				if strings.Contains(line, "prefill grace expired") {
-					graceLogs <- struct{}{}
+				if strings.Contains(line, "prefill stream failed") {
+					failureLogs <- struct{}{}
 				}
 			}, funcr.Options{}))
 			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1319,42 +1318,24 @@ func TestPrefillStep_SGLangCleanup(t *testing.T) {
 			}))
 			t.Cleanup(gw.Close)
 			t.Cleanup(cancel)
-			step, err := NewPrefillStep(gateway.NewWithTransport(nil, gw.URL), map[string]any{ParamKVConnector: kv.SGLang, "prefill_grace": grace.String()})
+			step, err := NewPrefillStep(gateway.NewWithTransport(nil, gw.URL), map[string]any{ParamKVConnector: kv.SGLang})
 			require.NoError(t, err)
 			reqCtx := &pipeline.RequestContext{OriginalPath: reqcommon.PathSGLangGenerate, Stream: true, Body: map[string]any{"stream": true}}
 			require.NoError(t, step.Execute(ctx, reqCtx))
 			t.Cleanup(func() { reqCtx.PrefillDrain.Cancel() })
-			started := time.Now()
 			switch name {
 			case "client cancellation":
 				cancel()
 			case "explicit abort":
 				reqCtx.PrefillDrain.Cancel()
-			case "grace expiry":
-				reqCtx.PrefillDrain.Release()
-				cancel()
 			}
 			select {
 			case <-reqCtx.PrefillDrain.Done():
 				require.ErrorIs(t, reqCtx.PrefillDrain.Err(), context.Canceled)
-				if name == "grace expiry" {
-					require.GreaterOrEqual(t, time.Since(started), grace)
-					require.Len(t, graceLogs, 1)
-				} else {
-					require.Empty(t, graceLogs)
-				}
+				require.Empty(t, failureLogs)
 			case <-testCtx.Done():
 				t.Fatal("prefill did not cancel")
 			}
-		})
-	}
-}
-
-func TestNewPrefillStep_InvalidGrace(t *testing.T) {
-	for _, value := range []string{"0s", "-1s", "30"} {
-		t.Run(value, func(t *testing.T) {
-			_, err := NewPrefillStep(gateway.NewWithTransport(nil, "http://gateway"), map[string]any{"prefill_grace": value})
-			require.ErrorContains(t, err, "prefill:")
 		})
 	}
 }
@@ -1386,7 +1367,7 @@ func TestPrefillStep_SGLangRequestScope(t *testing.T) {
 	}
 }
 
-func TestPrefillStep_SGLangLateFailure(t *testing.T) {
+func TestPrefillStep_SGLangStreamFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	release := make(chan struct{})
@@ -1413,11 +1394,10 @@ func TestPrefillStep_SGLangLateFailure(t *testing.T) {
 	reqCtx := &pipeline.RequestContext{OriginalPath: reqcommon.PathSGLangGenerate, Stream: true, Body: map[string]any{"stream": true}}
 	require.NoError(t, step.Execute(ctx, reqCtx))
 	defer reqCtx.PrefillDrain.Cancel()
-	reqCtx.PrefillDrain.Release()
 	close(release)
 	select {
 	case <-failureLogs:
 	case <-ctx.Done():
-		t.Fatal("late prefill failure was not logged")
+		t.Fatal("prefill failure was not logged")
 	}
 }
