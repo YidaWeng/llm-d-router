@@ -1165,14 +1165,15 @@ func TestDecodeStep_PrefillFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			drain := pipeline.NewPrefillDrain(func() {})
+			result := make(chan error, 1)
+			drain := &pipeline.PrefillDrain{Result: result, Cancel: func() {}}
 			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				if tc.headersSent {
 					w.Header().Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
 					w.(http.Flusher).Flush()
 				} else {
-					drain.Complete(io.ErrUnexpectedEOF)
+					result <- io.ErrUnexpectedEOF
 				}
 				<-r.Context().Done()
 			}))
@@ -1180,7 +1181,7 @@ func TestDecodeStep_PrefillFailure(t *testing.T) {
 			t.Cleanup(cancel)
 			step, err := NewDecodeStep(gateway.NewWithTransport(nil, gw.URL), map[string]any{ParamKVConnector: kv.SGLang})
 			require.NoError(t, err)
-			writer := &prefillFailureWriter{ResponseRecorder: httptest.NewRecorder(), drain: drain}
+			writer := &prefillFailureWriter{ResponseRecorder: httptest.NewRecorder(), result: result}
 			reqCtx := &pipeline.RequestContext{OriginalPath: reqcommon.PathSGLangGenerate, Body: map[string]any{},
 				PrefillDrain: drain, ResponseWriter: writer}
 			if tc.headersSent {
@@ -1196,11 +1197,11 @@ func TestDecodeStep_PrefillFailure(t *testing.T) {
 
 type prefillFailureWriter struct {
 	*httptest.ResponseRecorder
-	drain *pipeline.PrefillDrain
+	result chan<- error
 }
 
 func (w *prefillFailureWriter) WriteHeader(status int) {
 	w.ResponseRecorder.WriteHeader(status)
 	// Trigger prefill failure after decode commits its response headers.
-	w.drain.Complete(io.ErrUnexpectedEOF)
+	w.result <- io.ErrUnexpectedEOF
 }
