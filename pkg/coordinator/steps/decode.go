@@ -146,10 +146,7 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		// the body before the tail are already on the wire.
 		logger.Error(err, "flushing the rewritten usage block failed: client received a partial response")
 	}
-	if err := out.streamedError(DecodeStepName); err != nil {
-		return err
-	}
-	return nil
+	return out.streamedError(DecodeStepName)
 }
 
 // responseWriter returns the writer the decode response is streamed through,
