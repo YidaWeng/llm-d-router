@@ -102,18 +102,16 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	logger.V(logutil.DEFAULT).Info("sending request", "path", path)
 
 	prefillCtx := ctx
-	var drain *pipeline.PrefillDrain
+	var cancel context.CancelFunc
 	handedOff := false
 	if format == reqcommon.APITypeSGLangGenerate {
 		if reqCtx.PrefillDrain != nil {
 			return errors.New("prefill: a prefill stream is already running")
 		}
-		var cancel context.CancelFunc
 		prefillCtx, cancel = context.WithCancel(ctx)
-		drain = pipeline.NewPrefillDrain(cancel)
 		defer func() {
 			if !handedOff {
-				drain.Cancel()
+				cancel()
 			}
 		}()
 	}
@@ -136,7 +134,7 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 
 	reqCtx.PeerTopology = resp.Header.Get(reqcommon.PeerTopologyHeaderKey)
 	reqCtx.CaptureResponseHeaders(resp.Header)
-	if drain != nil {
+	if format == reqcommon.APITypeSGLangGenerate {
 		mediaType, _, mediaErr := mime.ParseMediaType(resp.Header.Get(reqcommon.HeaderContentType))
 		if mediaErr != nil || mediaType != reqcommon.MediaTypeEventStream {
 			return errors.New("prefill: streaming SGLang requires an event stream")
@@ -146,16 +144,17 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 			return errors.New("prefill: streaming SGLang requires a valid selected endpoint response header")
 		}
 		reqCtx.KVTransferParams[reqcommon.FieldBootstrapHost] = host
+		result := make(chan error, 1)
 		go func() {
-			defer drain.Cancel()
+			defer cancel()
 			defer resp.Body.Close()
 			err := drainSGLangPrefill(resp)
 			if err != nil && prefillCtx.Err() == nil {
 				logger.Error(err, "prefill stream failed")
 			}
-			drain.Complete(err)
+			result <- err
 		}()
-		reqCtx.PrefillDrain = drain
+		reqCtx.PrefillDrain = &pipeline.PrefillDrain{Result: result, Cancel: cancel}
 		handedOff = true
 		return nil
 	}

@@ -1330,8 +1330,8 @@ func TestPrefillStep_SGLangCleanup(t *testing.T) {
 				reqCtx.PrefillDrain.Cancel()
 			}
 			select {
-			case <-reqCtx.PrefillDrain.Done():
-				require.ErrorIs(t, reqCtx.PrefillDrain.Err(), context.Canceled)
+			case err := <-reqCtx.PrefillDrain.Result:
+				require.ErrorIs(t, err, context.Canceled)
 				require.Empty(t, failureLogs)
 			case <-testCtx.Done():
 				t.Fatal("prefill did not cancel")
@@ -1371,6 +1371,7 @@ func TestPrefillStep_SGLangStreamFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	release := make(chan struct{})
+	streamClosed := make(chan struct{})
 	failureLogs := make(chan struct{}, 1)
 	ctx = log.IntoContext(ctx, funcr.New(func(_, line string) {
 		if strings.Contains(line, "prefill stream failed") && strings.Contains(line, "bootstrap failed") {
@@ -1385,6 +1386,9 @@ func TestPrefillStep_SGLangStreamFailure(t *testing.T) {
 		select {
 		case <-release:
 			_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"bootstrap failed\"}}\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			close(streamClosed)
 		case <-r.Context().Done():
 		}
 	}))
@@ -1396,8 +1400,11 @@ func TestPrefillStep_SGLangStreamFailure(t *testing.T) {
 	defer reqCtx.PrefillDrain.Cancel()
 	close(release)
 	select {
-	case <-failureLogs:
+	case <-streamClosed:
+		require.NoError(t, ctx.Err(), "the reader must finish without a result consumer")
 	case <-ctx.Done():
-		t.Fatal("prefill failure was not logged")
+		t.Fatal("prefill reader did not close its response body")
 	}
+	require.ErrorContains(t, <-reqCtx.PrefillDrain.Result, "bootstrap failed")
+	require.Len(t, failureLogs, 1)
 }
